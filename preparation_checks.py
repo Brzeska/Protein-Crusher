@@ -236,7 +236,9 @@ def write_outputs(files):
             fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
             temp = Path(name)
             staged.append((temp, path))
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            binary = isinstance(text, bytes)  # e.g. a PNG figure
+            with os.fdopen(fd, "wb" if binary else "w",
+                           **({} if binary else {"encoding": "utf-8"})) as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())

@@ -22,12 +22,14 @@ __pycache__/
 pipeline_runs/
 tests/*
 !tests/test_clash_cleanup.py
+!tests/test_term_forces.py
 
 # Direct runs of the generic scripts (the pipeline writes these under pipeline_runs/)
 *_frames.pdb
 clash_cleaned*.pdb
 clash_cleaned*.json
 geometry_gate*.json
+*_term_forces.png
 
 # Python environments and tool caches
 .venv/

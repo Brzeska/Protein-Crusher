@@ -29,6 +29,8 @@
 #   MAX_ITERATIONS  iterations per minimization (2000)
 #   SAVE_EVERY      iterations between animation frames (5)
 #   TOLERANCE       RMS force target in kJ/mol/nm (10)
+#   TERM_FORCE_EVERY  iterations between per-term force samples in full-atom
+#                   relaxation, plotted to relaxed_term_forces.png; 0 = off (10)
 #   RUNS_DIR        parent directory for runs (pipeline_runs/ beside the input)
 #
 # Example on a GPU pod (fail instead of falling back to CPU):
@@ -52,11 +54,16 @@ THREADS=${THREADS:-2}
 MAX_ITERATIONS=${MAX_ITERATIONS:-2000}
 SAVE_EVERY=${SAVE_EVERY:-5}
 TOLERANCE=${TOLERANCE:-10}
+TERM_FORCE_EVERY=${TERM_FORCE_EVERY:-10}
 
 # Check settings now, so a typo fails before any work is done.
 case $PLATFORM in auto|CPU|CUDA|HIP|Metal) ;; *) echo "ERROR: invalid PLATFORM: $PLATFORM" >&2; exit 1 ;; esac
 if [[ ! $NSAMPLES =~ ^[1-9][0-9]*$ ]]; then echo "ERROR: NSAMPLES must be a positive integer: $NSAMPLES" >&2; exit 1; fi
 if [[ ! $SEED =~ ^[0-9]+$ ]]; then echo "ERROR: SEED must be a non-negative integer: $SEED" >&2; exit 1; fi
+if [[ ! $TERM_FORCE_EVERY =~ ^(0|[1-9][0-9]*)$ ]]; then echo "ERROR: TERM_FORCE_EVERY must be a non-negative integer: $TERM_FORCE_EVERY" >&2; exit 1; fi
+if [[ $TERM_FORCE_EVERY != 0 ]] && ! "$PYTHON" -c 'import matplotlib' 2>/dev/null; then
+    echo "ERROR: the per-term force plot needs matplotlib ($PYTHON -m pip install matplotlib), or set TERM_FORCE_EVERY=0" >&2; exit 1
+fi
 
 # Settings shared by the three minimization stages.
 MINIMIZE=(--platform "$PLATFORM" --threads "$THREADS" --max-iterations "$MAX_ITERATIONS"
@@ -81,7 +88,7 @@ PIPELINE_SHA256=$("$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(s
 log "Run directory: $RUN_DIR"
 log "Input: $INPUT"
 log "Pipeline script sha256: $PIPELINE_SHA256"
-log "Settings: pH=$PH; samples=$NSAMPLES; seed=$SEED; platform=$PLATFORM; threads=$THREADS; iteration cap=$MAX_ITERATIONS; RMS tolerance=$TOLERANCE kJ/mol/nm; frames every $SAVE_EVERY iterations"
+log "Settings: pH=$PH; samples=$NSAMPLES; seed=$SEED; platform=$PLATFORM; threads=$THREADS; iteration cap=$MAX_ITERATIONS; RMS tolerance=$TOLERANCE kJ/mol/nm; frames every $SAVE_EVERY iterations; term forces every $TERM_FORCE_EVERY iterations (0 = off)"
 # Keep the exact submitted structure for provenance. All stages use this copy.
 cp -- "$INPUT" "$RUN_DIR/raw_input.pdb"
 
@@ -119,7 +126,8 @@ relax_sample() {
     run_stage "$name 3/5 Hydrogen relaxation" relax_hydrogens_generic.py \
         --input "$dir/clash_cleaned.pdb" --output "$dir/hydrogen_relaxed.pdb" "${MINIMIZE[@]}" || return
     run_stage "$name 4/5 Full-atom relaxation" relax_full_structure_generic.py \
-        --input "$dir/hydrogen_relaxed.pdb" --output "$dir/relaxed.pdb" "${MINIMIZE[@]}" || return
+        --input "$dir/hydrogen_relaxed.pdb" --output "$dir/relaxed.pdb" "${MINIMIZE[@]}" \
+        --term-force-every "$TERM_FORCE_EVERY" || return
     run_stage "$name 5/5 Final geometry check" validate_clash_output.py \
         --input "$dir/relaxed.pdb" --cleanup-report "$dir/clash_cleaned.json" \
         --output "$dir/geometry_gate.json" || return
@@ -155,6 +163,9 @@ while IFS=$'\t' read -r sample status _; do
     [[ $sample == sample ]] || log "  $sample: $status"
 done < "$SUMMARY"
 log "Each sample folder holds relaxed.pdb (structure), relaxed_frames.pdb (animation), relaxed.json (report), geometry_gate.json."
+if [[ $TERM_FORCE_EVERY != 0 ]]; then
+    log "Per-term force plots: sample_*/relaxed_term_forces.png (data in relaxed.json under term_forces)."
+fi
 log "Protonation draws: $RUN_DIR/protonation_report.json. Log: $LOG"
 log "This is energy minimization, not a thermodynamic stability test."
 

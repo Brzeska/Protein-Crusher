@@ -142,10 +142,40 @@ pre-cleanup geometry; reassess them on the cleaned structure when those sites
 matter. Cleanup does not automatically restart the preparation pipeline or
 silently change protonation.
 
+## Per-term force plot
+
+The full-atom relaxation also records how large each force-field term's force
+is as minimization proceeds, and plots it to `relaxed_term_forces.png` beside
+`relaxed.pdb` (data under `term_forces` in `relaxed.json`). The seven terms are
+bond, angle, proper torsion, improper torsion, Lennard-Jones, Coulomb, and GBn2
+solvation. OpenMM holds propers and impropers in one force, and Lennard-Jones
+and Coulomb in another, so `term_forces.py` splits them in a separate
+diagnostic copy of the system: a torsion is proper when its four atoms form a
+bonded chain; the nonbonded force is copied twice, once with charges zeroed
+(Lennard-Jones) and once with epsilons zeroed (Coulomb), scaled 1-4 pairs
+included. The GBn2 term includes OpenMM's ACE nonpolar surface-area term.
+
+Every `TERM_FORCE_EVERY` iterations (default 10; `0` turns it off) the copy is
+evaluated, one force group at a time and in its own context, at the
+minimizer's exact positions, so the minimization path is unchanged. Each
+sample evaluates the nonbonded force twice and the implicit-solvent force once,
+so it costs somewhat more than one full force evaluation. The plotted
+size is the RMS over force components of the mobile atoms, the same measure as
+the tolerance; the net (total) force and the tolerance are drawn for reference.
+At the start the per-term forces are checked against the total force; a
+warning is printed if they do not sum to it.
+
+Matplotlib is required while the plot is on. To redraw a plot from a report:
+
+```bash
+python term_forces.py sample_001/relaxed.json --output relaxed_term_forces_redrawn.png
+```
+
 ## Lightweight verification
 
 ```bash
 OPENMM_CPU_THREADS=1 python -m unittest discover -s tests -p test_clash_cleanup.py -v
+OPENMM_CPU_THREADS=1 python -m unittest discover -s tests -p test_term_forces.py -v
 bash -n relax_pipeline.sh
 ```
 

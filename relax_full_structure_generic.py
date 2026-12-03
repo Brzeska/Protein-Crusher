@@ -16,6 +16,10 @@ dielectrics 1/78.3, temperature 298.15 K for screening only.
 Tries CUDA, HIP, Metal, then CPU with a warning. OpenCL is not auto-selected
 because it can expose CPU devices. --platform CPU forces CPU execution.
 Saves a new PDB, JSON report, and optimization frames every five iterations.
+Also plots the RMS force of each force-field term (bond, angle, proper and
+improper torsion, Lennard-Jones, Coulomb, implicit solvent) against iterations,
+from a separate diagnostic copy of the system (term_forces.py); needs matplotlib.
+--term-force-every 0 turns this off.
 Refuses overwrites; exit 2 means the saved result needs review. Can restart
 from a previous relaxed PDB by selecting a different --output filename.
 """
@@ -36,6 +40,7 @@ from openmm import unit
 from openmm.app import ForceField, NoCutoff, PDBFile, element
 import openmm.app as app
 import preparation_checks as checks
+import term_forces
 
 PROTEIN_FIELDS = ('amber14/protein.ff14SB.xml', 'amber99sbildn.xml')
 GB_MODELS = ('gbn2', 'gbn', 'obc2', 'obc1', 'hct')
@@ -132,6 +137,25 @@ class Progress(openmm.MinimizationReporter):
         return False
 
 
+class TermForceProgress(Progress):
+    """Progress that also samples each force-field term every `term_every` iterations.
+
+    OpenMM's reporter iteration index counts from 0 after the first L-BFGS
+    iteration, so `iteration + 1` iterations have completed at a report.
+    """
+
+    def __init__(self, topology, movable, initial_nm, every, sampler, term_every):
+        super().__init__(topology, movable, initial_nm, every)
+        self.sampler, self.term_every = sampler, term_every
+
+    def report(self, iteration, x, grad, args):
+        stop = super().report(iteration, x, grad, args)
+        completed = int(iteration) + 1
+        if completed % self.term_every == 0:
+            self.sampler.sample(completed, np.asarray(x).reshape((-1, 3)))
+        return stop
+
+
 def create_compute_context(system, threads, requested="auto"):
     """Try GPU-only backends; successful Context creation verifies availability.
 
@@ -192,16 +216,24 @@ def main():
     p.add_argument('--max-iterations', type=int, default=2000)
     p.add_argument('--save-every', type=int, default=5, help='Optimization iterations between saved frames')
     p.add_argument('--threads', type=int, default=2)
+    p.add_argument('--term-force-every', type=int, default=10,
+                   help='Iterations between per-term force samples for the term-force plot; 0 turns it off')
     args = p.parse_args()
     positive = [args.temperature_k, args.solvent_dielectric, args.solute_dielectric, args.tolerance,
                 args.max_iterations, args.save_every, args.threads]
     checks.require(all(np.isfinite(x) and x > 0 for x in positive) and
-                   np.isfinite(args.salt_molar) and args.salt_molar >= 0, 'Invalid numeric setting')
+                   np.isfinite(args.salt_molar) and args.salt_molar >= 0 and
+                   args.term_force_every >= 0, 'Invalid numeric setting')
+    terms_on = args.term_force_every > 0
+    checks.require(not terms_on or term_forces.plotting_available(),
+                   'The per-term force plot needs matplotlib (pip install matplotlib); '
+                   'or pass --term-force-every 0')
     source = args.input.resolve()
     output = (args.output or source.with_name(source.stem+'_full_relaxation.pdb')).resolve()
     checks.require(output.suffix.lower() == '.pdb', 'Output must have a .pdb extension')
     report_path, frames_path = output.with_suffix('.json'), output.with_name(output.stem+'_frames.pdb')
-    for path in (output, report_path, frames_path):
+    term_plot_path = output.with_name(output.stem+'_term_forces.png')
+    for path in (output, report_path, frames_path) + ((term_plot_path,) if terms_on else ()):
         checks.require(path != source and not path.exists(), f'Refusing to overwrite {path}')
     input_hash = sha(source)
     pdb = PDBFile(str(source))
@@ -220,6 +252,9 @@ def main():
                                                        args.solvent_dielectric, kappa)
     except ValueError as exc:
         raise ValueError('Input cannot be parameterized. Check missing atoms/hydrogens, termini, and residue templates. Original error: '+str(exc)) from exc
+    if terms_on:
+        implicit_label = 'Implicit solvent' if args.forcefield else term_forces.IMPLICIT_LABELS[args.implicit_model]
+        term_system, terms, torsion_counts = term_forces.split_system(system, topology, implicit_label)
     start_lengths = bond_lengths(system, topology, initial_nm)
     # Full-system geometric contact screen, distinct from force-field energy.
     indices = set(np.flatnonzero(movable).tolist())
@@ -229,7 +264,20 @@ def main():
     context.setPositions(initial_nm * unit.nanometer)
     start_energy = context.getState(energy=True).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
     checks.require(np.isfinite(start_energy), 'Nonfinite initial energy')
-    reporter = Progress(topology, movable, initial_nm, args.save_every)
+    if terms_on:
+        sampler = term_forces.TermForceSampler(term_system, terms, platform_name, properties, movable)
+        start_terms = sampler.sample(0, initial_nm)
+        start_forces = context.getState(forces=True).getForces(asNumpy=True).value_in_unit(
+            unit.kilojoule_per_mole/unit.nanometer)
+        split_check = term_forces.split_discrepancy(start_terms, start_forces, movable)
+        if not split_check['relative_rms'] <= 1e-3:
+            print(f'WARNING: per-term forces do not sum to the total force (relative RMS '
+                  f'discrepancy {split_check["relative_rms"]:.3g}); the term plot is suspect.', flush=True)
+        reporter = TermForceProgress(topology, movable, initial_nm, args.save_every, sampler,
+                                     args.term_force_every)
+        print(f'Sampling {len(terms)} force-field terms every {args.term_force_every} iterations.', flush=True)
+    else:
+        reporter = Progress(topology, movable, initial_nm, args.save_every)
     print(f'Relaxing all {int(movable.sum())} atoms; no positional restraints.', flush=True)
     print(f'Force fields: {fields}; screening kappa={kappa:.4f} /nm.', flush=True)
     # Independently verify final forces; OpenMM can return before convergence.
@@ -263,6 +311,24 @@ def main():
                        'iteration_limit_reached' if reporter.calls >= args.max_iterations else
                        'returned_before_limit_without_force_convergence')
     reporter.frames.append(final_nm.copy())
+    term_report, term_png = None, None
+    if terms_on:
+        last = reporter.trace[-1]['iteration'] + 1 if reporter.trace else 0
+        if sampler.samples[-1]['iteration'] == last:
+            sampler.samples.pop()  # replaced by the final positions below
+        sampler.sample(last, final_nm)
+        total_trace = ([[0, term_forces.rms(start_forces, movable)]] +
+                       [[t['iteration'] + 1, t['all_atom_rms_force_kj_mol_nm']] for t in reporter.trace])
+        term_png = term_forces.plot(sampler.samples, terms, total_trace, args.tolerance,
+                                    output.name, args.term_force_every)
+        term_report = dict(every=args.term_force_every, terms=terms, torsion_counts=torsion_counts,
+                           x_axis=term_forces.X_AXIS, force_measure=term_forces.FORCE_MEASURE,
+                           split_check_at_start=split_check, samples=sampler.samples,
+                           total_trace=total_trace, plot=str(term_plot_path),
+                           plot_sha256=hashlib.sha256(term_png).hexdigest(),
+                           module_sha256=sha(term_forces.__file__),
+                           note='Diagnostic copy of the system, evaluated in its own context; '
+                                'the minimization used the unsplit system.')
     after_contacts = checks.contact_screen(topology, final_nm*10, indices) if contact_supported else []
     buffer = io.StringIO()
     for line in [f'FULL-ATOM IMPLICIT SOLVENT MINIMIZATION: {status}',
@@ -309,11 +375,17 @@ def main():
                   contact_counts_before=dict(Counter(r['category'] for r in before_contacts)),
                   contact_counts_after=dict(Counter(r['category'] for r in after_contacts)),
                   optimization_trace=reporter.trace, trajectory=str(frames_path), frames=len(reporter.frames),
+                  term_forces=term_report,
                   trajectory_sha256=hashlib.sha256(frames.getvalue().encode()).hexdigest(),
                   note='Optimization frames are not physical-time dynamics. Remaining contact warnings need review; no assembly stability inference.')
     checks.require(sha(source)==input_hash, 'Input changed during run')
-    checks.write_outputs({output:contents, report_path:json.dumps(report,indent=2)+'\n', frames_path:frames.getvalue()})
+    outputs = {output:contents, report_path:json.dumps(report,indent=2)+'\n', frames_path:frames.getvalue()}
+    if term_png is not None:
+        outputs[term_plot_path] = term_png
+    checks.write_outputs(outputs)
     print(f'Saved candidate: {output}\nReport: {report_path}\nOptimization frames: {frames_path}')
+    if term_png is not None:
+        print(f'Per-term force plot: {term_plot_path}')
     print(f'Status: {status}; all-atom RMS force {rms:.5g} kJ/mol/nm; all atoms were mobile.')
     print(f'Stopping assessment: {stop_assessment}; internal optimizer exit code is not exposed.')
     print(f'Contacts after: {report["contact_counts_after"]} (geometric screen, not an energy criterion).')

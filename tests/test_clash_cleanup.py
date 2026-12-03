@@ -358,7 +358,7 @@ class CliTests(unittest.TestCase):
                 "    sys.exit(2)\n")
             for name in names: (folder/name).write_text(stub)
             source = folder/'input.pdb'; self.clean_pdb(source)
-            env = dict(os.environ, PYTHON=sys.executable, RUNS_DIR=str(folder/'runs'),
+            env = dict(os.environ, PYTHON=sys.executable, RUNS_DIR=str(folder/'runs'), TERM_FORCE_EVERY='0',
                        PYTHONPATH=str(folder)+os.pathsep+os.environ.get('PYTHONPATH', ''))
             result = subprocess.run(['bash', str(folder/'relax_pipeline.sh'), str(source)],
                                     capture_output=True, text=True, env=env, timeout=20)

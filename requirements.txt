@@ -5,6 +5,7 @@
 # These pin direct dependencies, not the entire transitive environment.
 openmm==8.6.1
 numpy==2.4.1
+matplotlib==3.11.2  # per-term force plot in full-atom relaxation
 
 # Additional requirements outside pip:
 # - Bash and standard Unix utilities for relax_pipeline.sh (macOS/Linux).
