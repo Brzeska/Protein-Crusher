@@ -120,7 +120,9 @@ def main():
             if r!=rs[-1]:require('OXT' not in aa,f'Internal OXT at {chain.id}:{r.id}; possible chain break')
         for left,right in zip(maps,maps[1:]):
             c,n=left['C'],right['N'];dist=float(np.linalg.norm(xyz[c.index]-xyz[n.index]))
-            require(n in adjacency[c] and 1.0<=dist<=1.8,
+            # Up to 2.0 A is a stretched peptide bond (some RibbonFold models reach 1.94 A) that the
+            # ff14SB C-N bond term restores during relaxation; longer is treated as a chain break.
+            require(n in adjacency[c] and 1.0<=dist<=2.0,
                     f'Chain {chain.id}: missing/nonphysical peptide link near {c.residue.id} ({dist:.3f} A); split or repair first')
         first,last=maps[0],maps[-1]
         require(all(a.residue==rs[0] for a in adjacency[first['N']]),'N terminus already linked outside its residue')
